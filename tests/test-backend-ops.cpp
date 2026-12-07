@@ -7927,6 +7927,54 @@ struct test_mul_mat_vec_fusion : public test_case {
     }
 };
 
+// GGML_OP_MUL_MAT_ID of one row multiplied by a scale of each chosen expert, then by a second one: the scale of an
+// expert's own blocks and the weight the router gives it, as Qwen3.5's NVFP4 experts take them
+struct test_mul_mat_id_scales : public test_case {
+    const ggml_type type;
+    const int64_t m;
+    const int64_t k;
+    const int n_mats;
+    const int n_used;
+    const int n_scales;
+
+    test_mul_mat_id_scales(ggml_type type, int64_t m, int64_t k, int n_mats, int n_used, int n_scales)
+        : type(type), m(m), k(k), n_mats(n_mats), n_used(n_used), n_scales(n_scales) {}
+
+    std::string vars() override {
+        return VARS_TO_STR6(type, m, k, n_mats, n_used, n_scales);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID_SCALES";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as  = ggml_new_tensor_3d(ctx, type, k, m, n_mats);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, 1);
+        if (n_used != n_mats) {
+            ids = ggml_view_2d(ctx, ids, n_used, 1, ids->nb[1], 0);
+        }
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, 1);
+        ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
+        for (int i = 0; i < n_scales; ++i) {
+            out = ggml_mul(ctx, out, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, 1));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+};
+
 // GGML_OP_SUM
 struct test_sum : public test_case {
     const ggml_type type;
@@ -12211,6 +12259,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             true, 16, 8, b, false, true, false));
     }
 
+    for (ggml_type type : {GGML_TYPE_NVFP4, GGML_TYPE_F16, GGML_TYPE_Q4_0}) {
+        for (int n_scales : {1, 2}) {
+            test_cases.emplace_back(new test_mul_mat_id_scales(type, 64, 256, 16, 8, n_scales));
+            test_cases.emplace_back(new test_mul_mat_id_scales(type, 96, 512, 32, 4, n_scales));
+        }
+    }
+
     // Fused row-pair coverage: minimum rows, an even pair, and an odd tail.
     // TODO: the max_nmse_err() for these cases is not estimated correctly causing sporadic false failures.
     //for (ggml_glu_op glu_op : { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU }) {
@@ -12356,6 +12411,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // The down projection of Qwen3.5-122B-A10B's NVFP4 experts for one row, with the experts' scales and the router's
+    // weights
+    for (int n_scales : {0, 1, 2}) {
+        test_cases.emplace_back(new test_mul_mat_id_scales(GGML_TYPE_NVFP4, 3072, 1024, 256, 8, n_scales));
+    }
 
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
     // note: same bytes either way, so a backend that indexes them differently shows it here
